@@ -313,6 +313,16 @@ pub struct VariableTypes {
 }
 
 impl VariableTypes {
+    /// The types of an input solution that binds each of `variables` to some term
+    pub fn bound<'a>(variables: impl IntoIterator<Item = &'a Variable>) -> Self {
+        Self {
+            inner: variables
+                .into_iter()
+                .map(|v| (v.clone(), VariableType::TERM))
+                .collect(),
+        }
+    }
+
     pub fn get(&self, variable: &Variable) -> VariableType {
         self.inner
             .get(variable)

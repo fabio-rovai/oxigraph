@@ -697,7 +697,10 @@ impl PreparedQuery<'_> {
             } => {
                 let mut pattern = GraphPattern::from(pattern);
                 if !self.evaluator.without_optimizations {
-                    pattern = Optimizer::optimize_graph_pattern(pattern);
+                    pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
+                        pattern,
+                        self.substitutions.keys(),
+                    );
                 }
                 let planning_duration = start_planning.elapsed();
                 let (results, explanation) =
@@ -719,7 +722,10 @@ impl PreparedQuery<'_> {
             } => {
                 let mut pattern = GraphPattern::from(pattern);
                 if !self.evaluator.without_optimizations {
-                    pattern = Optimizer::optimize_graph_pattern(pattern);
+                    pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
+                        pattern,
+                        self.substitutions.keys(),
+                    );
                 }
                 let planning_duration = start_planning.elapsed();
                 let (results, explanation) =
@@ -744,7 +750,10 @@ impl PreparedQuery<'_> {
             } => {
                 let mut pattern = GraphPattern::from(pattern);
                 if !self.evaluator.without_optimizations {
-                    pattern = Optimizer::optimize_graph_pattern(pattern);
+                    pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
+                        pattern,
+                        self.substitutions.keys(),
+                    );
                 }
                 let planning_duration = start_planning.elapsed();
                 let (results, explanation) =
@@ -768,7 +777,10 @@ impl PreparedQuery<'_> {
             } => {
                 let mut pattern = GraphPattern::from(pattern);
                 if !self.evaluator.without_optimizations {
-                    pattern = Optimizer::optimize_graph_pattern(pattern);
+                    pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
+                        pattern,
+                        self.substitutions.keys(),
+                    );
                 }
                 let planning_duration = start_planning.elapsed();
                 let (results, explanation) =
@@ -1320,5 +1332,49 @@ mod tests {
             .prepare(&query)
             .explain(&Dataset::new());
         assert!(format!("{explanation:?}").contains("Filter("));
+    }
+
+    fn count_solutions_with_x(query: &str, x: impl Into<Term>, dataset: &Dataset) -> Option<usize> {
+        let query = SparqlParser::new().parse_query(query).unwrap();
+        let results = QueryEvaluator::new()
+            .prepare(&query)
+            .substitute_variable(Variable::new("x").unwrap(), x)
+            .execute(dataset)
+            .unwrap();
+        if let QueryResults::Solutions(solutions) = results {
+            Some(solutions.map(Result::unwrap).count())
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn substituted_variable_is_bound_in_a_nested_group() {
+        // The evaluator carries a substituted value into every group, so the
+        // optimizer must not fold BOUND(?x) to false in a group that does not
+        // bind ?x itself.
+        let x = oxrdf::BlankNode::default();
+        let p = NamedNode::new("http://example.com/p").unwrap();
+        let mut dataset = Dataset::new();
+        dataset.insert(oxrdf::QuadRef::new(
+            &x,
+            &p,
+            &Literal::from(17),
+            oxrdf::GraphNameRef::DefaultGraph,
+        ));
+        let query = "SELECT ?x WHERE { ?x <http://example.com/p> ?a { FILTER(BOUND(?x)) } }";
+        assert_eq!(count_solutions_with_x(query, x.clone(), &dataset), Some(1));
+        let query = "SELECT ?x WHERE { ?x <http://example.com/p> ?a { FILTER(!BOUND(?x)) } }";
+        assert_eq!(count_solutions_with_x(query, x, &dataset), Some(0));
+    }
+
+    #[test]
+    fn substituted_variable_is_not_given_to_a_subquery_that_does_not_project_it() {
+        // A subquery only receives the input bindings it projects.
+        let query = "SELECT ?x ?y WHERE { BIND(?x AS ?z) { SELECT ?y WHERE { VALUES ?y { 1 } FILTER(!BOUND(?x)) } } }";
+        assert_eq!(
+            count_solutions_with_x(query, Literal::from(1), &Dataset::new()),
+            Some(1)
+        );
     }
 }

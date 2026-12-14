@@ -14,9 +14,31 @@ pub struct Optimizer;
 
 impl Optimizer {
     pub fn optimize_graph_pattern(pattern: GraphPattern) -> GraphPattern {
-        let pattern = Self::normalize_pattern(pattern, &VariableTypes::default());
-        let pattern = Self::reorder_joins(pattern, &VariableTypes::default());
-        Self::push_filters(pattern, Vec::new(), &VariableTypes::default())
+        Self::optimize_with_input_types(pattern, &VariableTypes::default())
+    }
+
+    /// Optimizes a graph pattern that is evaluated from a solution in which the
+    /// `bound` variables already have a value, as substituted variables do.
+    ///
+    /// [`optimize_graph_pattern`](Self::optimize_graph_pattern) plans from the empty
+    /// solution. In a group that does not bind `?v` itself it then folds `BOUND(?v)`
+    /// to `false`, and a filter that needs `?v` to an empty pattern. When `?v` is
+    /// substituted the evaluator does carry its value into that group, so a plan
+    /// folded that way drops solutions the query has.
+    pub fn optimize_graph_pattern_with_bound_variables<'a>(
+        pattern: GraphPattern,
+        bound: impl IntoIterator<Item = &'a Variable>,
+    ) -> GraphPattern {
+        Self::optimize_with_input_types(pattern, &VariableTypes::bound(bound))
+    }
+
+    fn optimize_with_input_types(
+        pattern: GraphPattern,
+        input_types: &VariableTypes,
+    ) -> GraphPattern {
+        let pattern = Self::normalize_pattern(pattern, input_types);
+        let pattern = Self::reorder_joins(pattern, input_types);
+        Self::push_filters(pattern, Vec::new(), input_types)
     }
 
     /// Normalize the pattern, discarding any join ordering information
@@ -142,7 +164,9 @@ impl Optimizer {
                 )
             }
             GraphPattern::Project { inner, variables } => {
-                GraphPattern::project(Self::normalize_pattern(*inner, input_types), variables)
+                // A subquery only receives the input bindings of the variables it projects
+                let inner_types = input_types.restricted_to(&variables);
+                GraphPattern::project(Self::normalize_pattern(*inner, &inner_types), variables)
             }
             GraphPattern::Distinct { inner } => {
                 GraphPattern::distinct(Self::normalize_pattern(*inner, input_types))
@@ -468,9 +492,10 @@ impl Optimizer {
                         final_filters.push(filter);
                     }
                 }
+                let inner_types = input_types.restricted_to(&variables);
                 GraphPattern::filter(
                     GraphPattern::project(
-                        Self::push_filters(*inner, inner_filters, input_types),
+                        Self::push_filters(*inner, inner_filters, &inner_types),
                         variables,
                     ),
                     Expression::and_all(final_filters),
@@ -750,7 +775,8 @@ impl Optimizer {
                 GraphPattern::reduced(Self::reorder_joins(*inner, input_types))
             }
             GraphPattern::Project { inner, variables } => {
-                GraphPattern::project(Self::reorder_joins(*inner, input_types), variables)
+                let inner_types = input_types.restricted_to(&variables);
+                GraphPattern::project(Self::reorder_joins(*inner, &inner_types), variables)
             }
             GraphPattern::OrderBy { inner, expression } => {
                 GraphPattern::order_by(Self::reorder_joins(*inner, input_types), expression)
