@@ -447,10 +447,16 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
         })
     }
 
+    /// Evaluates a `SELECT` pattern.
+    ///
+    /// With `output_len`, only the first `output_len` variables of the pattern
+    /// are returned: the ones after them were projected only so that their
+    /// substituted values reach the query.
     pub fn evaluate_select(
         &self,
         pattern: &GraphPattern,
         substitutions: impl IntoIterator<Item = (Variable, Term)>,
+        output_len: Option<usize>,
     ) -> (
         Result<QuerySolutionIter<'a>, QueryEvaluationError>,
         Rc<EvalNodeWithStats>,
@@ -465,6 +471,9 @@ impl<'a, D: QueryableDataset<'a>> SimpleEvaluator<'a, D> {
             Ok(from) => from,
             Err(e) => return (Err(e), stats),
         };
+        if let Some(output_len) = output_len {
+            variables.truncate(output_len);
+        }
         (
             Ok(decode_bindings(
                 self.dataset.clone(),
@@ -2282,7 +2291,8 @@ fn decode_bindings<'a, D: QueryableDataset<'a>>(
         variables,
         Box::new(iter.map(move |values| {
             let mut result = vec![None; tuple_size];
-            for (i, value) in values?.iter().enumerate() {
+            // A tuple may be longer than the solution: see `evaluate_select`
+            for (i, value) in values?.iter().enumerate().take(tuple_size) {
                 if let Some(term) = value {
                     result[i] = Some(dataset.externalize_term(term)?)
                 }

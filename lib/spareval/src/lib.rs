@@ -621,7 +621,10 @@ pub struct PreparedQuery<'a> {
 impl PreparedQuery<'_> {
     /// Substitute a variable with a given RDF term in the SPARQL query.
     ///
-    /// The variable must be part of the `SELECT` clause to be substituted.
+    /// The query is evaluated from a solution that binds the variable, so its
+    /// value reaches every group, `FILTER` and `EXISTS`, and a subquery that
+    /// projects it. A `SELECT` that does not project the variable is evaluated
+    /// as if it did, and the variable is left out of its solutions.
     ///
     /// Usage example:
     /// ```
@@ -695,7 +698,10 @@ impl PreparedQuery<'_> {
             Query::Select {
                 pattern, base_iri, ..
             } => {
-                let mut pattern = GraphPattern::from(pattern);
+                let (mut pattern, output_len) = project_substituted_variables(
+                    GraphPattern::from(pattern),
+                    &self.substitutions.keys().cloned().collect::<Vec<_>>(),
+                );
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
                         pattern,
@@ -708,7 +714,9 @@ impl PreparedQuery<'_> {
                         .evaluator
                         .simple_evaluator(dataset, self.dataset, base_iri, explain)
                     {
-                        Ok(evaluator) => evaluator.evaluate_select(&pattern, self.substitutions),
+                        Ok(evaluator) => {
+                            evaluator.evaluate_select(&pattern, self.substitutions, output_len)
+                        }
                         Err(e) => (Err(e), Rc::new(EvalNodeWithStats::empty())),
                     };
                 (
@@ -894,7 +902,7 @@ impl PreparedDeleteInsertUpdate<'_> {
         let (solutions, _) = self
             .evaluator
             .simple_evaluator(dataset, self.dataset, &self.base_iri, false)?
-            .evaluate_select(&pattern, []);
+            .evaluate_select(&pattern, [], None);
         Ok(DeleteInsertIter::new(solutions?, self.delete, self.insert))
     }
 }
@@ -1102,6 +1110,52 @@ impl fmt::Debug for QueryExplanation {
         }
         obj.field("tree", &self.inner);
         obj.finish_non_exhaustive()
+    }
+}
+
+/// Projects the substituted variables a `SELECT` does not project itself, and
+/// returns how many it does.
+///
+/// The evaluator gives a `SELECT`, like any subquery, the input bindings of the
+/// variables it projects, so a substituted variable that is not projected never
+/// reached the pattern. Projected for the evaluation, its value reaches every
+/// group as a projected variable's does, and `evaluate_select` leaves it out of
+/// the solutions again. It has the same value in every solution, so `DISTINCT`
+/// and `REDUCED` keep the solutions they would keep without it.
+fn project_substituted_variables(
+    pattern: GraphPattern,
+    substituted: &[Variable],
+) -> (GraphPattern, Option<usize>) {
+    match pattern {
+        GraphPattern::Slice {
+            inner,
+            start,
+            length,
+        } => {
+            let (inner, output_len) = project_substituted_variables(*inner, substituted);
+            (GraphPattern::slice(inner, start, length), output_len)
+        }
+        GraphPattern::Distinct { inner } => {
+            let (inner, output_len) = project_substituted_variables(*inner, substituted);
+            (GraphPattern::distinct(inner), output_len)
+        }
+        GraphPattern::Reduced { inner } => {
+            let (inner, output_len) = project_substituted_variables(*inner, substituted);
+            (GraphPattern::reduced(inner), output_len)
+        }
+        GraphPattern::Project {
+            inner,
+            mut variables,
+        } => {
+            let output_len = variables.len();
+            for variable in substituted {
+                if !variables.contains(variable) {
+                    variables.push(variable.clone());
+                }
+            }
+            (GraphPattern::project(*inner, variables), Some(output_len))
+        }
+        other => (other, None),
     }
 }
 
@@ -1366,6 +1420,29 @@ mod tests {
         assert_eq!(count_solutions_with_x(query, x.clone(), &dataset), Some(1));
         let query = "SELECT ?x WHERE { ?x <http://example.com/p> ?a { FILTER(!BOUND(?x)) } }";
         assert_eq!(count_solutions_with_x(query, x, &dataset), Some(0));
+    }
+
+    #[test]
+    fn substituted_variable_reaches_a_select_that_does_not_project_it() {
+        let query = SparqlParser::new()
+            .parse_query("SELECT DISTINCT ?y WHERE { VALUES ?y { 1 2 } { FILTER(?x = 1) } }")
+            .unwrap();
+        let dataset = Dataset::new();
+        let results = QueryEvaluator::new()
+            .prepare(&query)
+            .substitute_variable(Variable::new("x").unwrap(), Literal::from(1))
+            .execute(&dataset)
+            .unwrap();
+        let solutions = if let QueryResults::Solutions(solutions) = results {
+            Some(solutions)
+        } else {
+            None
+        }
+        .unwrap();
+        assert_eq!(solutions.variables(), [Variable::new("y").unwrap()]);
+        let solutions = solutions.map(Result::unwrap).collect::<Vec<_>>();
+        assert_eq!(solutions.len(), 2);
+        assert!(solutions.iter().all(|s| s.get("x").is_none()));
     }
 
     #[test]
