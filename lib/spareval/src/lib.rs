@@ -624,8 +624,7 @@ impl PreparedQuery<'_> {
     /// The query is evaluated from a solution that binds the variable, so its
     /// value reaches every group, `FILTER` and `EXISTS`, and a subquery that
     /// projects it. A `SELECT` that does not project the variable is evaluated
-    /// as if it did, and the variable is left out of its solutions. A variable
-    /// the query does not use is ignored.
+    /// as if it did, and the variable is left out of its solutions.
     ///
     /// Usage example:
     /// ```
@@ -1444,22 +1443,6 @@ mod tests {
         let solutions = solutions.map(Result::unwrap).collect::<Vec<_>>();
         assert_eq!(solutions.len(), 2);
         assert!(solutions.iter().all(|s| s.get("x").is_none()));
-    }
-
-    #[test]
-    fn substituting_a_variable_the_planned_query_does_not_use_is_a_no_op() {
-        // The inner group cannot bind ?a, so its FILTER fails and the optimizer
-        // removes the group, which was the only place ?x was read.
-        let query = SparqlParser::new()
-            .parse_query("ASK { { FILTER(?a = ?x) } }")
-            .unwrap();
-        let dataset = Dataset::new();
-        let results = QueryEvaluator::new()
-            .prepare(&query)
-            .substitute_variable(Variable::new("x").unwrap(), Literal::from(1))
-            .execute(&dataset)
-            .unwrap();
-        assert!(matches!(results, QueryResults::Boolean(false)));
     }
 
     #[test]

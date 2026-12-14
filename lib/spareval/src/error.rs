@@ -16,8 +16,6 @@ pub enum QueryEvaluationError {
     #[error("{0}")]
     Service(#[source] Box<dyn Error + Send + Sync>),
     /// If a variable present in the given initial substitution is not present in the `SELECT` part of the query
-    ///
-    /// No longer returned: a substituted variable the query does not use is ignored.
     #[error("The SPARQL query does not contains variable {0} in its SELECT projection")]
     NotExistingSubstitutedVariable(Variable),
     /// Error if the dataset returns the default graph even if a named graph is expected
