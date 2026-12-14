@@ -623,8 +623,11 @@ impl PreparedQuery<'_> {
     ///
     /// The query is evaluated from a solution that binds the variable, so its
     /// value reaches every group, `FILTER` and `EXISTS`, and a subquery that
-    /// projects it. A `SELECT` that does not project the variable is evaluated
-    /// as if it did, and the variable is left out of its solutions.
+    /// projects it. A query that does not project the variable is evaluated as
+    /// if it did, and a `SELECT` leaves it out of its solutions. That covers a
+    /// `SELECT` that does not list it, and an `ASK`, `CONSTRUCT` or `DESCRIBE`
+    /// that only reads it in a `FILTER`: those are projected on the variables
+    /// in scope, as `SELECT *` is.
     ///
     /// Usage example:
     /// ```
@@ -694,14 +697,13 @@ impl PreparedQuery<'_> {
         QueryExplanation,
     ) {
         let start_planning = Timer::now();
+        let substituted = self.substitutions.keys().cloned().collect::<Vec<_>>();
         let (results, plan_node_with_stats, planning_duration) = match self.query {
             Query::Select {
                 pattern, base_iri, ..
             } => {
-                let (mut pattern, output_len) = project_substituted_variables(
-                    GraphPattern::from(pattern),
-                    &self.substitutions.keys().cloned().collect::<Vec<_>>(),
-                );
+                let (mut pattern, output_len) =
+                    project_substituted_variables(GraphPattern::from(pattern), &substituted);
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
                         pattern,
@@ -728,7 +730,8 @@ impl PreparedQuery<'_> {
             Query::Ask {
                 pattern, base_iri, ..
             } => {
-                let mut pattern = GraphPattern::from(pattern);
+                let (mut pattern, _) =
+                    project_substituted_variables(GraphPattern::from(pattern), &substituted);
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
                         pattern,
@@ -756,7 +759,8 @@ impl PreparedQuery<'_> {
                 base_iri,
                 ..
             } => {
-                let mut pattern = GraphPattern::from(pattern);
+                let (mut pattern, _) =
+                    project_substituted_variables(GraphPattern::from(pattern), &substituted);
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
                         pattern,
@@ -783,7 +787,8 @@ impl PreparedQuery<'_> {
             Query::Describe {
                 pattern, base_iri, ..
             } => {
-                let mut pattern = GraphPattern::from(pattern);
+                let (mut pattern, _) =
+                    project_substituted_variables(GraphPattern::from(pattern), &substituted);
                 if !self.evaluator.without_optimizations {
                     pattern = Optimizer::optimize_graph_pattern_with_bound_variables(
                         pattern,
@@ -1113,15 +1118,18 @@ impl fmt::Debug for QueryExplanation {
     }
 }
 
-/// Projects the substituted variables a `SELECT` does not project itself, and
+/// Projects the substituted variables a query does not project itself, and
 /// returns how many it does.
 ///
-/// The evaluator gives a `SELECT`, like any subquery, the input bindings of the
-/// variables it projects, so a substituted variable that is not projected never
-/// reached the pattern. Projected for the evaluation, its value reaches every
-/// group as a projected variable's does, and `evaluate_select` leaves it out of
-/// the solutions again. It has the same value in every solution, so `DISTINCT`
-/// and `REDUCED` keep the solutions they would keep without it.
+/// The evaluator gives a projection, like any subquery, the input bindings of
+/// the variables it projects, so a substituted variable that is not projected
+/// never reached the pattern. Every query form has one: a `SELECT` its own, and
+/// an `ASK`, `CONSTRUCT` or `DESCRIBE` the variables in scope, which leaves out
+/// a variable only a `FILTER` reads. Projected for the evaluation, its value
+/// reaches every group as a projected variable's does, and `evaluate_select`
+/// leaves it out of the solutions again. It has the same value in every
+/// solution, so `DISTINCT` and `REDUCED` keep the solutions they would keep
+/// without it.
 fn project_substituted_variables(
     pattern: GraphPattern,
     substituted: &[Variable],
@@ -1443,6 +1451,45 @@ mod tests {
         let solutions = solutions.map(Result::unwrap).collect::<Vec<_>>();
         assert_eq!(solutions.len(), 2);
         assert!(solutions.iter().all(|s| s.get("x").is_none()));
+    }
+
+    #[test]
+    fn substituted_variable_reaches_an_ask_that_only_filters_on_it() {
+        // ASK is projected on the variables in scope, and ?m is not in scope.
+        let s = NamedNode::new("http://example.com/s").unwrap();
+        let p = NamedNode::new("http://example.com/p").unwrap();
+        let mut dataset = Dataset::new();
+        dataset.insert(oxrdf::QuadRef::new(
+            &s,
+            &p,
+            &Literal::from(30),
+            oxrdf::GraphNameRef::DefaultGraph,
+        ));
+        for (query, expected) in [
+            (
+                "ASK { ?s <http://example.com/p> ?a FILTER(?a >= ?m) }",
+                true,
+            ),
+            (
+                "ASK { ?s <http://example.com/p> ?a FILTER(?a < ?m) }",
+                false,
+            ),
+            (
+                "ASK { ?s <http://example.com/p> ?a { FILTER(?m = 18) } }",
+                true,
+            ),
+        ] {
+            let query = SparqlParser::new().parse_query(query).unwrap();
+            let results = QueryEvaluator::new()
+                .prepare(&query)
+                .substitute_variable(Variable::new("m").unwrap(), Literal::from(18))
+                .execute(&dataset)
+                .unwrap();
+            assert!(
+                matches!(results, QueryResults::Boolean(b) if b == expected),
+                "{query}"
+            );
+        }
     }
 
     #[test]
