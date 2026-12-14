@@ -2329,16 +2329,16 @@ fn encode_initial_bindings<'a, D: QueryableDataset<'a>>(
 ) -> Result<InternalTuple<D::InternalTerm>, QueryEvaluationError> {
     let mut encoded_terms = InternalTuple::with_capacity(variables.len());
     for (variable, term) in values {
-        if !put_variable_value(
+        // A variable the planned pattern does not use has nothing to bind. That
+        // includes one the optimizer removed along with the only group or
+        // filter that read it, so the query text cannot tell the caller in
+        // advance which variables will be used.
+        put_variable_value(
             &variable,
             variables,
             dataset.internalize_term(term)?,
             &mut encoded_terms,
-        ) {
-            return Err(QueryEvaluationError::NotExistingSubstitutedVariable(
-                variable,
-            ));
-        }
+        );
     }
     Ok(encoded_terms)
 }
